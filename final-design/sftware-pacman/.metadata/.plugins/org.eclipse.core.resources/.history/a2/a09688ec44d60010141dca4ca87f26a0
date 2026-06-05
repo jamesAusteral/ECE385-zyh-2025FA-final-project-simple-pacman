@@ -1,0 +1,411 @@
+#include <stdio.h>
+#include "platform.h"
+#include "lw_usb/GenericMacros.h"
+#include "lw_usb/GenericTypeDefs.h"
+#include "lw_usb/MAX3421E.h"
+#include "lw_usb/USB.h"
+#include "lw_usb/usb_ch9.h"
+#include "lw_usb/transfer.h"
+#include "lw_usb/HID.h"
+
+#include "map.h"
+
+#include "xparameters.h"
+#include <xgpio.h>
+extern HID_DEVICE hid_device;
+
+
+// 定义方向常量
+#define DIR_STOP  0
+#define DIR_UP    1
+#define DIR_DOWN  2
+#define DIR_LEFT  3
+#define DIR_RIGHT 4
+
+int current_direction = DIR_STOP; // 初始静止
+
+int next_direction = DIR_STOP; //储存预输入，这个输入一直在预备改变方向，替代了之前的每次键盘输入判断一次是否变向
+
+//原有变量：用于数码管显示的GPIO
+static XGpio Gpio_hex;
+
+//【新增变量】：用于发送 Pacman 坐标的 GPIO
+static XGpio Gpio_pacman;
+
+// Ghost A（自动 BFS）
+int ghostA_x = 192;
+int ghostA_y = 160;
+
+// Ghost B（手动 IJKL）
+int ghostB_x = 432;
+int ghostB_y = 160;
+int ghostB_dir = DIR_STOP;
+
+int pacman_x = 320;
+int pacman_y = 224;
+
+static XGpio Gpio_ghostA;
+static XGpio Gpio_ghostB;
+
+
+
+static BYTE addr = 1; 				//hard-wired USB address
+const char* const devclasses[] = { " Uninitialized", " HID Keyboard", " HID Mouse", " Mass storage" };
+
+
+
+BYTE GetDriverandReport() {
+	BYTE i;
+	BYTE rcode;
+	BYTE device = 0xFF;
+	BYTE tmpbyte;
+
+	DEV_RECORD* tpl_ptr;
+	xil_printf("Reached USB_STATE_RUNNING (0x40)\n");
+	for (i = 1; i < USB_NUMDEVICES; i++) {
+		tpl_ptr = GetDevtable(i);
+		if (tpl_ptr->epinfo != NULL) {
+			xil_printf("Device: %d", i);
+			xil_printf("%s \n", devclasses[tpl_ptr->devclass]);
+			device = tpl_ptr->devclass;
+		}
+	}
+	//Query rate and protocol
+	rcode = XferGetIdle(addr, 0, hid_device.interface, 0, &tmpbyte);
+	if (rcode) {   //error handling
+		xil_printf("GetIdle Error. Error code: ");
+		xil_printf("%x \n", rcode);
+	} else {
+		xil_printf("Update rate: ");
+		xil_printf("%x \n", tmpbyte);
+	}
+	xil_printf("Protocol: ");
+	rcode = XferGetProto(addr, 0, hid_device.interface, &tmpbyte);
+	if (rcode) {   //error handling
+		xil_printf("GetProto Error. Error code ");
+		xil_printf("%x \n", rcode);
+	} else {
+		xil_printf("%d \n", tmpbyte);
+	}
+	return device;
+}
+
+void printHex (u32 data, unsigned channel)
+{
+	XGpio_DiscreteWrite (&Gpio_hex, channel, data);
+}
+
+int score = 0; //计分使用
+
+
+//ghostA
+int bfs_next_direction(int gx, int gy, int px, int py) {
+    static int visited[MAP_HEIGHT][MAP_WIDTH];
+    static int parent_x[MAP_HEIGHT][MAP_WIDTH];
+    static int parent_y[MAP_HEIGHT][MAP_WIDTH];
+
+    memset(visited, 0, sizeof(visited));
+
+    int qx[1024], qy[1024], qh = 0, qt = 0;
+    qx[qt] = gx;
+    qy[qt] = gy;
+    qt++;
+    visited[gy][gx] = 1;
+
+    int dirs[4][2] = {
+        {1,0}, {-1,0}, {0,1}, {0,-1}
+    };
+
+    while (qh < qt) {
+        int x = qx[qh], y = qy[qh];
+        qh++;
+
+        if (x == px && y == py) break;
+
+        for (int i = 0; i < 4; i++) {
+            int nx = x + dirs[i][0];
+            int ny = y + dirs[i][1];
+            if (nx < 0 || nx >= MAP_WIDTH || ny < 0 || ny >= MAP_HEIGHT) continue;
+            if (is_grid_wall(nx, ny)) continue;
+            if (visited[ny][nx]) continue;
+
+            visited[ny][nx] = 1;
+            parent_x[ny][nx] = x;
+            parent_y[ny][nx] = y;
+            qx[qt] = nx;
+            qy[qt] = ny;
+            qt++;
+        }
+    }
+
+    int cx = px, cy = py;
+
+    // 回溯到紧挨着 ghost 的格子
+    while (!(cx == gx && cy == gy)) {
+        int px0 = parent_x[cy][cx];
+        int py0 = parent_y[cy][cx];
+
+        if (px0 == gx && py0 == gy) {
+            if (cx > gx) return DIR_RIGHT;
+            if (cx < gx) return DIR_LEFT;
+            if (cy > gy) return DIR_DOWN;
+            if (cy < gy) return DIR_UP;
+        }
+        cx = px0;
+        cy = py0;
+    }
+
+    return DIR_STOP;
+}
+
+void update_ghostA() {
+    int gx = (ghostA_x - OFFSET_X + 8) / TILE_SIZE;
+    int gy = (ghostA_y - OFFSET_Y + 8) / TILE_SIZE;
+
+    int px = (pacman_x - OFFSET_X + 8) / TILE_SIZE;
+    int py = (pacman_y - OFFSET_Y + 8) / TILE_SIZE;
+
+    int dir = bfs_next_direction(gx, gy, px, py);
+
+    if (can_move(ghostA_x, ghostA_y, dir)) {
+        switch (dir) {
+            case DIR_UP: ghostA_y -= 2; break;
+            case DIR_DOWN: ghostA_y += 2; break;
+            case DIR_LEFT: ghostA_x -= 2; break;
+            case DIR_RIGHT: ghostA_x += 2; break;
+        }
+    }
+
+    u32 pack = (ghostA_y << 16) | (ghostA_x & 0x3FF);
+    XGpio_DiscreteWrite(&Gpio_ghostA, 1, pack);
+}
+
+
+
+//ghostB
+void update_ghostB() {
+    if (can_move(ghostB_x, ghostB_y, ghostB_dir)) {
+        switch (ghostB_dir) {
+            case DIR_UP: ghostB_y -= 2; break;
+            case DIR_DOWN: ghostB_y += 2; break;
+            case DIR_LEFT: ghostB_x -= 2; break;
+            case DIR_RIGHT: ghostB_x += 2; break;
+        }
+    }
+
+    u32 pack = (ghostB_y << 16) | (ghostB_x & 0x3FF);
+    XGpio_DiscreteWrite(&Gpio_ghostB, 1, pack);
+}
+
+
+#define GAME_START   0
+#define GAME_RUNNING 1
+#define GAME_WIN     2
+#define GAME_DIE     3
+
+int game_state = GAME_START;
+
+
+
+int main() {
+    init_platform();
+
+    // 1. 初始化 GPIO
+    XGpio_Initialize(&Gpio_hex, XPAR_GPIO_USB_KEYCODE_DEVICE_ID);
+   	XGpio_SetDataDirection(&Gpio_hex, 1, 0x00000000);
+   	XGpio_SetDataDirection(&Gpio_hex, 2, 0x00000000);
+
+   	// 初始化gpio socre
+   	XGpio Gpio_score;
+   	XGpio_Initialize(&Gpio_score, XPAR_AXI_GPIO_1_DEVICE_ID);
+   	XGpio_SetDataDirection(&Gpio_score, 1, 0x0);
+
+   	//初始化 两个ghosts
+   	XGpio_Initialize(&Gpio_ghostA, XPAR_GPIO_GHOSTA_REGS_DEVICE_ID);
+   	XGpio_SetDataDirection(&Gpio_ghostA, 1, 0x0);
+
+   	XGpio_Initialize(&Gpio_ghostB, XPAR_GPIO_GHOSTB_REGS_DEVICE_ID);
+   	XGpio_SetDataDirection(&Gpio_ghostB, 1, 0x0);
+
+
+
+    int status = XGpio_Initialize(&Gpio_pacman, XPAR_AXI_GPIO_0_DEVICE_ID);
+    if (status != XST_SUCCESS) {
+    	xil_printf("Pacman GPIO Init Failed!\n");
+    }
+    XGpio_SetDataDirection(&Gpio_pacman, 1, 0x00000000);
+
+
+   	BYTE rcode;
+	BOOT_MOUSE_REPORT buf;
+	BOOT_KBD_REPORT kbdbuf;
+
+	BYTE runningdebugflag = 0;
+	BYTE errorflag = 0;
+	BYTE device;
+
+    // --- 游戏状态变量 ---
+    int speed = 2;       // 速度建议设小一点，配合计数器调节
+
+    u32 initial_grid = (pacman_y << 16) | pacman_x;
+    XGpio_DiscreteWrite(&Gpio_pacman, 1, initial_grid);
+
+
+	xil_printf("initializing MAX3421E...\n");
+	MAX3421E_init();
+	xil_printf("initializing USB...\n");
+	USB_init();
+
+	xil_printf("Initializing Map BRAM...\r\n");
+	init_map_memory();
+
+	while (1) {
+
+
+
+		MAX3421E_Task();
+		USB_Task();
+
+
+
+		if (game_state == GAME_START) {
+		    static int start_timer = 0;
+		    start_timer++;
+
+		    if (start_timer >= 180) { // 大约 3 秒
+		        game_state = GAME_RUNNING;
+		    }
+
+		    continue; // 不执行游戏逻辑
+		}
+
+        // 逻辑块 1: USB 输入处理 (只负责改变方向 current_direction)
+
+		if (GetUsbTaskState() == USB_STATE_RUNNING) {
+			if (!runningdebugflag) {
+				runningdebugflag = 1;
+				device = GetDriverandReport();
+			} else if (device == 1) {
+				// --- 键盘处理 ---
+				rcode = kbdPoll(&kbdbuf);
+
+				if (rcode == hrNAK) {
+					// 没按键，正常情况，什么都不做，不要 continue，让程序往下跑去执行移动
+				} else if (rcode) {
+					// 通信错误，跳过本次循环
+					xil_printf("Rcode: %x \n", rcode);
+					continue;
+				} else {
+                    // rcode == 0，说明读取成功
+                    // 检查是否有键按下 (keycode[0] != 0)
+                    if (kbdbuf.keycode[0] != 0) {
+                    	char keycode = kbdbuf.keycode[0];
+
+						// 这里只更新意图方向 next_direction
+						// 不检查碰撞，不更新 current_direction
+						switch (keycode) {
+							case 0x04: case 0x50: next_direction = DIR_LEFT; break;
+							case 0x07: case 0x4F: next_direction = DIR_RIGHT; break;
+							case 0x1A: case 0x52: next_direction = DIR_UP; break;
+							case 0x16: case 0x51: next_direction = DIR_DOWN; break;
+						}
+						// Ghost B IJKL 控制
+						switch (keycode) {
+						    case 0x0C: ghostB_dir = DIR_UP; break;    // I
+						    case 0x0D: ghostB_dir = DIR_LEFT; break;  // J
+						    case 0x0E: ghostB_dir = DIR_DOWN; break;  // K
+						    case 0x0F: ghostB_dir = DIR_RIGHT; break; // L
+						}
+
+                    }
+                }
+                // 把按键显示在数码管上
+				printHex (kbdbuf.keycode[0], 1);
+
+			} else if (device == 2) {
+                // 鼠标逻辑 忽略
+				rcode = mousePoll(&buf);
+				if (rcode == hrNAK) {
+                    // Do nothing
+				} else if (rcode) {
+					xil_printf("Rcode: %x \n", rcode);
+					continue;
+				}
+			}
+		} else if (GetUsbTaskState() == USB_STATE_ERROR) {
+			if (!errorflag) {
+				errorflag = 1;
+				xil_printf("USB Error State\n");
+			}
+		} else {
+			if (runningdebugflag) {
+				runningdebugflag = 0;
+				MAX3421E_init();
+				USB_init();
+			}
+			errorflag = 0;
+		}
+
+
+        // 逻辑块 2: 物理运动处理 (无论是否有输入，每一帧都执行)
+		static int move_counter = 0;
+		move_counter++;
+
+        // 速度控制，几个周期后move一次
+		if (move_counter > 1) {
+			move_counter = 0;
+			// 尝试转弯逻辑
+			// 如果玩家有新的意图，并且现在能转弯了
+			if (next_direction != DIR_STOP && next_direction != current_direction) {
+				if (can_move(pacman_x, pacman_y, next_direction)) {
+					current_direction = next_direction; // 转弯成功！
+				}
+			}
+
+
+			if (current_direction != DIR_STOP) {
+				// 检查当前方向是否可行
+				if (can_move(pacman_x, pacman_y, current_direction)) {
+					// 可以走，更新坐标
+					switch (current_direction) {
+						case DIR_LEFT:  pacman_x -= speed; break;
+						case DIR_RIGHT: pacman_x += speed; break;
+						case DIR_UP:    pacman_y -= speed; break;
+						case DIR_DOWN:  pacman_y += speed; break;
+					}
+				} else {
+					// 撞墙停下
+				}
+				// 【新增 2】吃豆子检测
+				// 每次移动后，检查当前位置有没有豆子
+				if (check_bean_eat(pacman_x, pacman_y)) {
+					score += 10; // 一个豆子 10 分
+					XGpio_DiscreteWrite(&Gpio_score, 1, score); // 发送给硬件
+				}
+				// 更新 GPIO
+				u32 grid_data = (pacman_y << 16) | pacman_x;
+				XGpio_DiscreteWrite(&Gpio_pacman, 1, grid_data);
+			}
+			static int ghost_counter = 0;
+			ghost_counter++;
+
+			if (ghost_counter >= 3) {   // 幽灵大约每 3 帧移动一次
+			    ghost_counter = 0;
+
+			    update_ghostA(); // 自动幽灵
+			    update_ghostB(); // 手动幽灵 (I J K L)
+			}
+		}
+
+		if (abs(pacman_x - ghostA_x) < 12 && abs(pacman_y - ghostA_y) < 12) {
+		    xil_printf("Pacman hit by Ghost A! Game Over!\n");
+		}
+
+		if (abs(pacman_x - ghostB_x) < 12 && abs(pacman_y - ghostB_y) < 12) {
+		    xil_printf("Pacman hit by Ghost B! Game Over!\n");
+		}
+	} // End of while(1)
+
+    cleanup_platform();
+	return 0;
+}

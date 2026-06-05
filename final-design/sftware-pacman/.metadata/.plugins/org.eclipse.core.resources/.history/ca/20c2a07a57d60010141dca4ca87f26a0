@@ -1,0 +1,159 @@
+#include "map.h"
+#include <stdlib.h> // for abs() or general utility
+
+// 注意：map_vram 必须在这里定义，并指向 BRAM 地址
+volatile u32 *map_vram = (u32 *)BRAM_BASE_ADDR;
+
+// 静态地图数据：32位整数，只用低28位
+// 1 = 墙, 0 = 路
+static u32 map_static_data[MAP_HEIGHT] = {
+    0x0FFFFFFF, // 0
+    0x08006001, // 1
+    0x0BDF6FBD, // 2
+    0x0BDF6FBD, // 3
+    0x08000001, // 4
+    0x0BDBFDBD, // 5
+    0x08186181, // 6
+    0x0FDF6FBF, // 7
+    0x0FD801BF, // 8
+    0x0003FC00, // 9 (鬼屋区域)
+    0x0FDA05BF, // 10
+    0x0FDBFDBF, // 11
+    0x0FD801BF, // 12
+    0x081BFD81, // 13
+    0x0BC0003D, // 14
+    0x0BDBFDBD, // 15
+    0x0BDBFDBD, // 16
+    0x08006001, // 17
+    0x0BDF6FBD, // 18
+    0x0BDF6FBD, // 19
+    0x08C00031, // 20
+    0x0EDBFDB7, // 21
+    0x0EDBFDB7, // 22
+    0x08186181, // 23
+    0x0BFF6FFD, // 24
+    0x0BFF6FFD, // 25
+    0x08000001, // 26
+    0x0FFFFFFF, // 27
+    0,0,0       // 28-30 (MAP_HEIGHT=31)
+};
+
+
+// 辅助：检查网格 (gx, gy) 是否是墙
+int is_grid_wall(int gx, int gy) {
+    if (gx < 0 || gx >= MAP_WIDTH || gy < 0 || gy >= MAP_HEIGHT) return 1; // 越界视为墙
+    // C语言数组 map_static_data[gy] 是一个整数，我们需要检查它的第 (27 - gx) 位
+    return (map_static_data[gy] >> (MAP_WIDTH - 1 - gx)) & 1; // 使用 MAP_WIDTH-1 更通用
+}
+
+// --- 核心功能 1: 初始化显存 ---
+void init_map_memory() {
+    for (int y = 0; y < MAP_HEIGHT; y++) {
+        for (int x = 0; x < MAP_WIDTH; x++) {
+            int index = y * MAP_WIDTH + x;
+
+            // 1. 判断是否是墙 (使用静态数据)
+            if (is_grid_wall(x, y)) {
+                map_vram[index] = TILE_WALL; // 写入显存
+            }
+            // 2. 判断是否是鬼屋，鬼屋及其附近不放豆子 (地图坐标 9~18, 8~12)
+            else if (y >= 8 && y <= 12 && x >= 9 && x <= 18) {
+                map_vram[index] = TILE_EMPTY; // 写入显存
+            }
+            // 3. 剩下的路铺满豆子
+            else {
+                map_vram[index] = TILE_BEAN; // 写入显存
+            }
+        }
+    }
+}
+
+// --- 核心功能 2: 吃豆判定 ---
+int check_bean_eat(int x, int y) {
+    // 计算 Pac-Man 中心点所在的网格
+    int gx = (x - OFFSET_X + TILE_SIZE/2) / TILE_SIZE;
+    int gy = (y - OFFSET_Y + TILE_SIZE/2) / TILE_SIZE;
+
+    // 防止越界
+    if (gx < 0 || gx >= MAP_WIDTH || gy < 0 || gy >= MAP_HEIGHT) return 0;
+
+    int index = gy * MAP_WIDTH + gx;
+
+    // 读取 BRAM，看当前格子是不是豆子
+    if (map_vram[index] == TILE_BEAN) {
+        // 是豆子！吃掉它！
+        map_vram[index] = TILE_EMPTY; // 写 0 到显存，硬件会自动让豆子消失
+        return 1; // 告诉 main 函数加分
+    }
+    return 0;
+}
+
+
+// --- 核心功能 3: 碰撞检测 (can_move) ---
+// 逻辑与您提供的保持一致，但使用了 map.h 中的宏
+int can_move(int x, int y, int direction) {
+    int check_x = x - OFFSET_X;
+    int check_y = y - OFFSET_Y;
+
+    int offset = 2; // 预判距离
+
+    int g_x1, g_y1, g_x2, g_y2;
+
+    switch (direction) {
+        case DIR_UP:
+            check_y -= offset;
+            g_x1 = check_x / TILE_SIZE;
+            g_y1 = check_y / TILE_SIZE;
+            g_x2 = (check_x + TILE_SIZE - 1) / TILE_SIZE; // 检查右侧边界
+            g_y2 = check_y / TILE_SIZE;
+            break;
+        case DIR_DOWN:
+            check_y += TILE_SIZE + offset; // 底部
+            g_x1 = check_x / TILE_SIZE;
+            g_y1 = (check_y - 1) / TILE_SIZE;
+            g_x2 = (check_x + TILE_SIZE - 1) / TILE_SIZE;
+            g_y2 = (check_y - 1) / TILE_SIZE;
+            break;
+        case DIR_LEFT:
+            check_x -= offset;
+            g_x1 = check_x / TILE_SIZE;
+            g_y1 = check_y / TILE_SIZE;
+            g_x2 = check_x / TILE_SIZE;
+            g_y2 = (check_y + TILE_SIZE - 1) / TILE_SIZE;
+            break;
+        case DIR_RIGHT:
+            check_x += TILE_SIZE + offset;
+            g_x1 = (check_x - 1) / TILE_SIZE;
+            g_y1 = check_y / TILE_SIZE;
+            g_x2 = (check_x - 1) / TILE_SIZE;
+            g_y2 = (check_y + TILE_SIZE - 1) / TILE_SIZE;
+            break;
+        default:
+            return 0;
+    }
+
+    // 检查两个预判网格是否为墙
+    if (is_grid_wall(g_x1, g_y1) || is_grid_wall(g_x2, g_y2)) {
+        return 0; // 撞墙了
+    }
+    return 1; // 可以走
+}
+
+
+// --- 核心功能 4: 获取剩余豆子数 (用于胜利判定) ---
+int get_remaining_beans(void) {
+    int count = 0;
+
+    // 遍历整个 BRAM 显存来计算剩余豆子数量
+    for (int y = 0; y < MAP_HEIGHT; y++) {
+        for (int x = 0; x < MAP_WIDTH; x++) {
+            int index = y * MAP_WIDTH + x;
+
+            // 读取 BRAM 中的瓦片类型
+            if (map_vram[index] == TILE_BEAN) {
+                count++;
+            }
+        }
+    }
+    return count;
+}

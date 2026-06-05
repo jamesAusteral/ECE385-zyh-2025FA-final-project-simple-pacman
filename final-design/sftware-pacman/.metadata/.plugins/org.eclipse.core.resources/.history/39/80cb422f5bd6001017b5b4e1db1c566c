@@ -1,0 +1,542 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h> // 用于 memset
+#include "platform.h"
+#include "lw_usb/GenericMacros.h"
+#include "lw_usb/GenericTypeDefs.h"
+#include "lw_usb/MAX3421E.h"
+#include "lw_usb/USB.h"
+#include "lw_usb/usb_ch9.h"
+#include "lw_usb/transfer.h"
+#include "lw_usb/HID.h"
+
+#include "map.h"
+#include "xparameters.h"
+#include <xgpio.h>
+#include <xil_types.h>
+
+extern HID_DEVICE hid_device;
+
+// --- 初始位置常量 (用于重置) ---
+#define PACMAN_START_X 320
+#define PACMAN_START_Y 224
+#define GHOSTA_START_X (320 - 32)
+#define GHOSTA_START_Y (224 - 32)
+#define GHOSTB_START_X (320 + 32)
+#define GHOSTB_START_Y (224 - 32)
+
+// --- 游戏状态变量 ---
+int game_state = GAME_STATE_START;
+
+// --- 游戏参数 ---
+// 速度已经在 map.h 中被引用，保持一致
+// #define OFFSET_X    96
+// #define OFFSET_Y    0
+// #define TILE_SIZE   16
+// #define MAP_W       28
+// #define MAP_H       31
+
+// --- 全局变量 ---
+int current_direction = DIR_STOP;
+int next_direction = DIR_STOP;
+int pacman_x = PACMAN_START_X;
+int pacman_y = PACMAN_START_Y;
+
+// Ghost A (AI BFS)
+int ghostA_x = GHOSTA_START_X;
+int ghostA_y = GHOSTA_START_Y;
+int ghostA_dir = DIR_LEFT;
+
+// Ghost B (手动 IJKL)
+int ghostB_x = GHOSTB_START_X;
+int ghostB_y = GHOSTB_START_Y;
+int ghostB_dir = DIR_STOP;
+int ghostB_next_dir = DIR_STOP;
+
+// 玩家（Pacman）的基础速度
+int pacman_speed = 4; // 建议设置为 2 或 4 (能被 TILE_SIZE=16 整除)
+// 幽灵（Ghost）的速度，是玩家的一半
+int ghost_speed = 2; // 必须是 pacman_speed 的一半
+
+int score = 0;
+
+// GPIO
+static XGpio Gpio_hex;
+static XGpio Gpio_pacman;
+static XGpio Gpio_score;
+static XGpio Gpio_ghostA;
+static XGpio Gpio_ghostB;
+
+static BYTE addr = 1;
+const char* const devclasses[] = { " Uninitialized", " HID Keyboard", " HID Mouse", " Mass storage" };
+
+// =============================================================
+// BFS 算法部分 (保持不变)
+// =============================================================
+// ... (BFS 算法代码) ...
+
+// 简单的队列结构
+typedef struct {
+    short x;
+    short y;
+} Point;
+
+// BFS 全局缓存，避免栈溢出
+static unsigned char visited[MAP_H][MAP_W];
+static unsigned char pred_dir[MAP_H][MAP_W];
+static Point queue[MAP_H * MAP_W]; // 队列最大容量
+
+// 获取反方向
+int get_opposite_dir(int dir) {
+    if (dir == DIR_UP) return DIR_DOWN;
+    if (dir == DIR_DOWN) return DIR_UP;
+    if (dir == DIR_LEFT) return DIR_RIGHT;
+    if (dir == DIR_RIGHT) return DIR_LEFT;
+    return DIR_STOP;
+}
+
+// 核心 BFS 函数
+int bfs_next_move(int gx, int gy, int target_gx, int target_gy) {
+    if (gx < 0 || gx >= MAP_W || gy < 0 || gy >= MAP_H) return DIR_STOP;
+    if (target_gx < 0 || target_gx >= MAP_W || target_gy < 0 || target_gy >= MAP_H) return DIR_STOP;
+
+    if (gx == target_gx && gy == target_gy) return DIR_STOP;
+
+    memset(visited, 0, sizeof(visited));
+    memset(pred_dir, 0, sizeof(pred_dir));
+
+    int head = 0;
+    int tail = 0;
+
+    queue[tail].x = gx;
+    queue[tail].y = gy;
+    tail++;
+    visited[gy][gx] = 1;
+
+    int found = 0;
+
+    while (head < tail) {
+        Point u = queue[head];
+        head++;
+
+        if (u.x == target_gx && u.y == target_gy) {
+            found = 1;
+            break;
+        }
+
+        int dx[5] = {0, 0, 0, -1, 1}; // 0, UP, DOWN, LEFT, RIGHT
+        int dy[5] = {0, -1, 1, 0, 0};
+
+        for (int dir = 1; dir <= 4; dir++) {
+            int nx = u.x + dx[dir];
+            int ny = u.y + dy[dir];
+
+            if (nx >= 0 && nx < MAP_W && ny >= 0 && ny < MAP_H) {
+                if (!visited[ny][nx] && !is_grid_wall(nx, ny)) {
+                    visited[ny][nx] = 1;
+                    pred_dir[ny][nx] = dir;
+                    queue[tail].x = nx;
+                    queue[tail].y = ny;
+                    tail++;
+                }
+            }
+        }
+    }
+
+    if (!found) {
+        return (rand() % 4) + 1;
+    }
+
+    int curr_x = target_gx;
+    int curr_y = target_gy;
+    int move_dir = DIR_STOP;
+
+    while (curr_x != gx || curr_y != gy) {
+        int dir_arrival = pred_dir[curr_y][curr_x];
+        move_dir = dir_arrival;
+
+        if (dir_arrival == DIR_UP) curr_y += 1;
+        else if (dir_arrival == DIR_DOWN) curr_y -= 1;
+        else if (dir_arrival == DIR_LEFT) curr_x += 1;
+        else if (dir_arrival == DIR_RIGHT) curr_x -= 1;
+
+        if (curr_x == gx && curr_y == gy) break;
+    }
+
+    return move_dir;
+}
+
+
+// =============================================================
+// 新增：碰撞检测（Pacman <-> Ghost）
+// =============================================================
+
+// 检查两个 16x16 实体是否重叠 (AABB 碰撞检测)
+int check_collision(int x1, int y1, int x2, int y2) {
+    // x1, y1 是 Pacman 的左上角
+    // x2, y2 是 Ghost 的左上角
+    int size = TILE_SIZE; // 16
+
+    // 检查 X 轴是否有重叠
+    int x_overlap = (x1 < x2 + size) && (x1 + size > x2);
+    // 检查 Y 轴是否有重叠
+    int y_overlap = (y1 < y2 + size) && (y1 + size > y2);
+
+    return x_overlap && y_overlap;
+}
+
+// 检查 Pacman 是否被任意 Ghost 撞到
+void check_game_over() {
+    if (check_collision(pacman_x, pacman_y, ghostA_x, ghostA_y) ||
+        check_collision(pacman_x, pacman_y, ghostB_x, ghostB_y)) {
+        game_state = GAME_STATE_DEAD;
+    }
+}
+
+// =============================================================
+// USB & Main Logic
+// =============================================================
+
+BYTE GetDriverandReport() {
+    // ... (保持不变)
+    BYTE i;
+    BYTE rcode;
+    BYTE device = 0xFF;
+    BYTE tmpbyte;
+    DEV_RECORD* tpl_ptr;
+
+    for (i = 1; i < USB_NUMDEVICES; i++) {
+        tpl_ptr = GetDevtable(i);
+        if (tpl_ptr->epinfo != NULL) {
+            device = tpl_ptr->devclass;
+        }
+    }
+    rcode = XferGetIdle(addr, 0, hid_device.interface, 0, &tmpbyte);
+    rcode = XferGetProto(addr, 0, hid_device.interface, &tmpbyte);
+    return device;
+}
+
+void printHex (u32 data, unsigned channel) {
+    XGpio_DiscreteWrite (&Gpio_hex, channel, data);
+}
+
+// ----------------------------------------------------
+// 新增：游戏重置函数
+// ----------------------------------------------------
+void reset_game() {
+    // 1. 重置地图和豆子
+    init_map_memory();
+
+    // 2. 重置分数和状态
+    score = 0;
+    XGpio_DiscreteWrite(&Gpio_score, 1, score);
+    game_state = GAME_STATE_PLAY; // 直接进入游玩状态
+
+    // 3. 重置角色位置和方向
+    pacman_x = PACMAN_START_X;
+    pacman_y = PACMAN_START_Y;
+    current_direction = DIR_STOP;
+    next_direction = DIR_STOP;
+
+    ghostA_x = GHOSTA_START_X;
+    ghostA_y = GHOSTA_START_Y;
+    ghostA_dir = DIR_LEFT;
+
+    ghostB_x = GHOSTB_START_X;
+    ghostB_y = GHOSTB_START_Y;
+    ghostB_dir = DIR_STOP;
+    ghostB_next_dir = DIR_STOP;
+
+    // 4. 更新 GPIO 坐标
+    XGpio_DiscreteWrite(&Gpio_pacman, 1, (pacman_y << 16) | pacman_x);
+    XGpio_DiscreteWrite(&Gpio_ghostA, 1, (ghostA_y << 16) | ghostA_x);
+    XGpio_DiscreteWrite(&Gpio_ghostB, 1, (ghostB_y << 16) | ghostB_x);
+}
+
+
+int main() {
+    init_platform();
+
+    // --- GPIO 初始化 (保持不变) ---
+    XGpio_Initialize(&Gpio_hex, XPAR_GPIO_USB_KEYCODE_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_hex, 1, 0x0);
+    XGpio_SetDataDirection(&Gpio_hex, 2, 0x0);
+
+    XGpio_Initialize(&Gpio_score, XPAR_AXI_GPIO_1_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_score, 1, 0x0);
+
+    int status = XGpio_Initialize(&Gpio_pacman, XPAR_AXI_GPIO_0_DEVICE_ID);
+    if (status != XST_SUCCESS) xil_printf("Pacman GPIO Init Failed!\n");
+    XGpio_SetDataDirection(&Gpio_pacman, 1, 0x0);
+
+    XGpio_Initialize(&Gpio_ghostA, XPAR_GPIO_GHOSTA_REGS_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_ghostA, 1, 0x0);
+
+    XGpio_Initialize(&Gpio_ghostB, XPAR_GPIO_GHOSTB_REGS_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_ghostB, 1, 0x0);
+
+
+    // --- USB ---
+    BYTE rcode;
+    // BOOT_MOUSE_REPORT buf; // 未使用
+    BOOT_KBD_REPORT kbdbuf;
+    BYTE runningdebugflag = 0;
+    BYTE errorflag = 0;
+    BYTE device;
+
+    xil_printf("System Init Done. BFS Algorithm Ready.\n");
+    MAX3421E_init();
+    USB_init();
+
+    // 第一次启动时，调用重置函数来初始化所有状态
+    reset_game();
+    // 将状态设为 GAME_STATE_START，等待用户按下启动键 'P'
+    game_state = GAME_STATE_START;
+
+
+    while (1) {
+        MAX3421E_Task();
+        USB_Task();
+
+        // --- USB 处理 ---
+        if (GetUsbTaskState() == USB_STATE_RUNNING) {
+            if (!runningdebugflag) {
+                runningdebugflag = 1;
+                device = GetDriverandReport();
+            } else if (device == 1) {
+                rcode = kbdPoll(&kbdbuf);
+                if (rcode == hrNAK || rcode) {
+                    // continue;
+                } else {
+                    if (kbdbuf.keycode[0] != 0) {
+                        char keycode = kbdbuf.keycode[0];
+                        // 检查全局控制键
+                        if (keycode == 0x13) { // 'P' 键
+                            if (game_state == GAME_STATE_START) reset_game();
+                            else if (game_state == GAME_STATE_DEAD || game_state == GAME_STATE_WIN) reset_game();
+                        }
+
+                        // 只有在 PLAY 状态才处理移动输入
+                        if (game_state == GAME_STATE_PLAY) {
+                            switch (keycode) {
+                                // Pacman: WASD / Arrows
+                                case 0x04: case 0x50: next_direction = DIR_LEFT; break;
+                                case 0x07: case 0x4F: next_direction = DIR_RIGHT; break;
+                                case 0x1A: case 0x52: next_direction = DIR_UP; break;
+                                case 0x16: case 0x51: next_direction = DIR_DOWN; break;
+                                // Ghost B: IJKL
+                                case 0x0C: ghostB_next_dir = DIR_UP; break;
+                                case 0x0D: ghostB_next_dir = DIR_LEFT; break;
+                                case 0x0E: ghostB_next_dir = DIR_DOWN; break;
+                                case 0x0F: ghostB_next_dir = DIR_RIGHT; break;
+                            }
+                        }
+                    }
+                }
+                printHex (kbdbuf.keycode[0], 1);
+            } else if (device == 2) {
+                // Ignore Mouse
+            }
+        } else if (GetUsbTaskState() == USB_STATE_ERROR) {
+            if (!errorflag) errorflag = 1;
+        } else {
+            if (runningdebugflag) {
+                runningdebugflag = 0;
+                MAX3421E_init();
+                USB_init();
+            }
+            errorflag = 0;
+        }
+
+        // --- 物理运动循环 (每两帧更新一次) ---
+        static int move_counter = 0;
+        move_counter++;
+
+        if (move_counter > 1) {
+            move_counter = 0;
+
+            // ----------------------------------------
+            // 状态机核心逻辑
+            // ----------------------------------------
+            if (game_state == GAME_STATE_PLAY) {
+                // A. 游戏进行中
+                // ----------------------------------------
+
+                // 1. Pacman (玩家) 移动逻辑
+                if (next_direction != DIR_STOP && next_direction != current_direction) {
+                    if (can_move(pacman_x, pacman_y, next_direction)) {
+                        current_direction = next_direction;
+                    }
+                }
+                if (current_direction != DIR_STOP) {
+                    if (can_move(pacman_x, pacman_y, current_direction)) {
+                        switch (current_direction) {
+                            case DIR_LEFT:  pacman_x -= pacman_speed; break;
+                            case DIR_RIGHT: pacman_x += pacman_speed; break;
+                            case DIR_UP:    pacman_y -= pacman_speed; break;
+                            case DIR_DOWN:  pacman_y += pacman_speed; break;
+                        }
+                    }
+                    // 吃豆和加分
+                    if (check_bean_eat(pacman_x, pacman_y)) {
+                        score += 10;
+                        XGpio_DiscreteWrite(&Gpio_score, 1, score);
+                    }
+                    XGpio_DiscreteWrite(&Gpio_pacman, 1, (pacman_y << 16) | pacman_x);
+                }
+
+                // 2. Ghost B (手动 IJKL) 移动逻辑
+                if (ghostB_next_dir != DIR_STOP && ghostB_next_dir != ghostB_dir) {
+                    if (can_move(ghostB_x, ghostB_y, ghostB_next_dir))
+                        ghostB_dir = ghostB_next_dir;
+                }
+                if (ghostB_dir != DIR_STOP) {
+                    if (can_move(ghostB_x, ghostB_y, ghostB_dir)) {
+                        switch (ghostB_dir) {
+                            case DIR_LEFT:  ghostB_x -= ghost_speed; break;
+                            case DIR_RIGHT: ghostB_x += ghost_speed; break;
+                            case DIR_UP:    ghostB_y -= ghost_speed; break;
+                            case DIR_DOWN:  ghostB_y += ghost_speed; break;
+                        }
+                    }
+                    XGpio_DiscreteWrite(&Gpio_ghostB, 1, (ghostB_y << 16) | ghostB_x);
+                }
+
+                // 3. Ghost A (智能 AI - BFS 寻路) 移动逻辑
+                int rel_x = ghostA_x - OFFSET_X;
+                int rel_y = ghostA_y - OFFSET_Y;
+                int is_aligned = ((rel_x % TILE_SIZE == 0) && (rel_y % TILE_SIZE == 0));
+
+                if (is_aligned) {
+                    int gx = rel_x / TILE_SIZE;
+                    int gy = rel_y / TILE_SIZE;
+                    int tx = (pacman_x - OFFSET_X + 8) / TILE_SIZE;
+                    int ty = (pacman_y - OFFSET_Y + 8) / TILE_SIZE;
+
+                    if (gx != tx || gy != ty) {
+                        int best_dir = bfs_next_move(gx, gy, tx, ty);
+                        if (best_dir != DIR_STOP) {
+                            ghostA_dir = best_dir;
+                        } else {
+                            if (!can_move(ghostA_x, ghostA_y, ghostA_dir)) {
+                                ghostA_dir = (rand() % 4) + 1;
+                            }
+                        }
+                    }
+                }
+
+                if (ghostA_dir != DIR_STOP) {
+                    if (can_move(ghostA_x, ghostA_y, ghostA_dir)) {
+                        switch (ghostA_dir) {
+                            case DIR_LEFT:  ghostA_x -= ghost_speed; break;
+                            case DIR_RIGHT: ghostA_x += ghost_speed; break;
+                            case DIR_UP:    ghostA_y -= ghost_speed; break;
+                            case DIR_DOWN:  ghostA_y += ghost_speed; break;
+                        }
+                    } else if (is_aligned) {
+                        // 撞墙且对齐，必须换方向防止卡死
+                        ghostA_dir = (rand() % 4) + 1;
+                    }
+                }
+                XGpio_DiscreteWrite(&Gpio_ghostA, 1, (ghostA_y << 16) | ghostA_x);
+
+                // 4. 碰撞和胜利检测 (本帧末尾检查)
+                check_game_over();
+                if (is_game_won()) {
+                    game_state = GAME_STATE_WIN;
+                }
+
+            } else if (game_state == GAME_STATE_DEAD) {
+                // B. 死亡状态：闪烁 D1，显示 DEAD
+                // ----------------------------------------
+                static int flash_counter = 0;
+                static int dead_timer = 0;
+
+                flash_counter++;
+                dead_timer++;
+
+                // 隐藏所有角色
+                XGpio_DiscreteWrite(&Gpio_pacman, 1, 0xFFFFFFFF);
+                XGpio_DiscreteWrite(&Gpio_ghostA, 1, 0xFFFFFFFF);
+                XGpio_DiscreteWrite(&Gpio_ghostB, 1, 0xFFFFFFFF);
+
+                // D1 闪烁逻辑 (50 帧亮，50 帧灭)
+                if (flash_counter <= 50) {
+                    // 1. 亮 (0 ~ 50 帧)
+                    XGpio_DiscreteWrite(&Gpio_score, 1, GAME_STATE_DEAD); // 显示 D1
+                } else {
+                    // 2. 灭 (51 ~ 100 帧)
+                    XGpio_DiscreteWrite(&Gpio_score, 1, 0x00000000);      // 熄灭
+                }
+
+                // 重置闪烁计数器
+                if (flash_counter >= 100) {
+                    flash_counter = 0;
+                }
+
+                // Hex Display 显示 'DEAD'
+                printHex(0xD, 2); // 0xDEAD
+                printHex(0xE, 1);
+
+                // 保持死亡状态一定时间后，等待按 P 键重置
+                // 5 秒大约是 300 帧 (假设 60 FPS)
+                if (dead_timer > 300) {
+                    game_state = GAME_STATE_START;
+                    dead_timer = 0;
+                    // 清除 Hex Display 和 Score Display
+                    XGpio_DiscreteWrite(&Gpio_score, 1, 0x00000000);
+                    printHex(0x0, 1);
+                    printHex(0x0, 2);
+                }
+
+            } else if (game_state == GAME_STATE_WIN) {
+                // C. 胜利状态：常亮 C0，显示 WIN
+                // ----------------------------------------
+                static int win_timer = 0;
+                win_timer++;
+
+                // 隐藏所有角色
+                XGpio_DiscreteWrite(&Gpio_pacman, 1, 0xFFFFFFFF);
+                XGpio_DiscreteWrite(&Gpio_ghostA, 1, 0xFFFFFFFF);
+                XGpio_DiscreteWrite(&Gpio_ghostB, 1, 0xFFFFFFFF);
+
+                // Score GPIO 显示 C0
+                XGpio_DiscreteWrite(&Gpio_score, 1, GAME_STATE_WIN);
+
+                // Hex Display 显示 'WIN' (使用 0x E  N D 代替 'WIN')
+                printHex(0xE, 2); // E (WIN)
+                printHex(0x0, 1); // 0 (N)
+                // 假设你的 Hex Display 映射可以显示 N
+                // 如果不能，保持 0 即可，或者显示 W I N 的 ASCII 码
+
+                // 保持胜利状态，等待按 P 键重置
+                if (win_timer > 300) {
+                    game_state = GAME_STATE_START;
+                    win_timer = 0;
+                    XGpio_DiscreteWrite(&Gpio_score, 1, 0x00000000);
+                    printHex(0x0, 1);
+                    printHex(0x0, 2);
+                }
+
+            } else if (game_state == GAME_STATE_START) {
+                // D. 初始/等待状态
+                // ----------------------------------------
+                // 隐藏所有角色，Score/Hex Display 保持空白或显示分数 (0)
+                XGpio_DiscreteWrite(&Gpio_pacman, 1, 0xFFFFFFFF);
+                XGpio_DiscreteWrite(&Gpio_ghostA, 1, 0xFFFFFFFF);
+                XGpio_DiscreteWrite(&Gpio_ghostB, 1, 0xFFFFFFFF);
+                XGpio_DiscreteWrite(&Gpio_score, 1, 0x00000000);
+
+                // Hex Display 可以显示 'P' 键等待
+                printHex(0x00000000, 1); // 可以显示 'P' 的十六进制码 0x0000000C
+                printHex(0x00000000, 2);
+
+            }
+
+
+        } // End move_counter
+    } // End while(1)
+
+    cleanup_platform();
+    return 0;
+}

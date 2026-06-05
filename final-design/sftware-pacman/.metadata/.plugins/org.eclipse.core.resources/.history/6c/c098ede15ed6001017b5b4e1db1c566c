@@ -1,0 +1,329 @@
+#include <stdio.h>
+#include "platform.h"
+#include "lw_usb/GenericMacros.h"
+// 解决宏定义冲突
+#ifdef FALSE
+#undef FALSE
+#endif
+#ifdef TRUE
+#undef TRUE
+#endif
+#include "lw_usb/GenericTypeDefs.h"
+
+#include "lw_usb/MAX3421E.h"
+#include "lw_usb/USB.h"
+#include "lw_usb/usb_ch9.h"
+#include "lw_usb/transfer.h"
+#include "lw_usb/HID.h"
+
+#include "map.h"
+
+#include "xparameters.h"
+#include <xgpio.h>
+extern HID_DEVICE hid_device;
+
+// --- 游戏状态定义 ---
+#define GAME_STATE_PLAYING 0
+#define GAME_STATE_WIN     1
+#define GAME_STATE_OVER    2 // 死亡或游戏结束
+
+// 定义方向常量 (在 map.h 中已经定义，这里为了兼容你的旧代码也保留)
+#define DIR_STOP  0
+#define DIR_UP    1
+#define DIR_DOWN  2
+#define DIR_LEFT  3
+#define DIR_RIGHT 4
+
+int current_direction = DIR_STOP; // 初始静止
+int next_direction = DIR_STOP; //储存预输入
+
+//原有变量：用于数码管显示的GPIO
+static XGpio Gpio_hex;
+
+//【新增变量】：用于发送 Pacman 坐标的 GPIO
+static XGpio Gpio_pacman;
+
+// 【新增变量】：用于发送 Ghost 坐标的 GPIO (假设存在，如果不存在请修改你的硬件设计)
+static XGpio Gpio_ghost;
+
+// 【新增】游戏状态变量
+static int game_state = GAME_STATE_PLAYING;
+
+// 【新增】Ghost 坐标（仅用于演示清空角色）
+// 请替换为你的实际 Ghost 坐标变量
+int ghost_x_a = 288;
+int ghost_y_a = 224;
+
+
+static BYTE addr = 1; 				//hard-wired USB address
+const char* const devclasses[] = { " Uninitialized", " HID Keyboard", " HID Mouse", " Mass storage" };
+
+// 【新增】清空角色函数
+// 通过发送一个屏幕外的坐标来隐藏 Pac-Man 和 Ghost
+void clear_characters() {
+    u32 offscreen_data = (0xFFFF << 16) | 0xFFFF; // 远超屏幕的坐标
+    XGpio_DiscreteWrite(&Gpio_pacman, 1, offscreen_data);
+    // 假设你有 Ghost 的 GPIO，也清空它
+    // XGpio_DiscreteWrite(&Gpio_ghost, 1, offscreen_data);
+    xil_printf("--- Characters Cleared ---\n");
+}
+
+
+BYTE GetDriverandReport() {
+	BYTE i;
+	BYTE rcode;
+	BYTE device = 0xFF;
+	BYTE tmpbyte;
+
+	DEV_RECORD* tpl_ptr;
+	xil_printf("Reached USB_STATE_RUNNING (0x40)\n");
+	for (i = 1; i < USB_NUMDEVICES; i++) {
+		tpl_ptr = GetDevtable(i);
+		if (tpl_ptr->epinfo != NULL) {
+			xil_printf("Device: %d", i);
+			xil_printf("%s \n", devclasses[tpl_ptr->devclass]);
+			device = tpl_ptr->devclass;
+		}
+	}
+	//Query rate and protocol
+	rcode = XferGetIdle(addr, 0, hid_device.interface, 0, &tmpbyte);
+    (void)rcode; // 抑制 rcode 警告
+	if (rcode) {//error handling
+		xil_printf("GetIdle Error. Error code: ");
+		xil_printf("%x \n", rcode);
+	} else {
+		xil_printf("Update rate: ");
+		xil_printf("%x \n", tmpbyte);
+	}
+	xil_printf("Protocol: ");
+	rcode = XferGetProto(addr, 0, hid_device.interface, &tmpbyte);
+	if (rcode) {//error handling
+		xil_printf("GetProto Error. Error code ");
+		xil_printf("%x \n", rcode);
+	} else {
+		xil_printf("%d \n", tmpbyte);
+	}
+	return device;
+}
+
+void printHex (u32 data, unsigned channel)
+{
+	XGpio_DiscreteWrite (&Gpio_hex, channel, data);
+}
+
+int score = 0; //计分使用
+
+// 【新增】检测 Pac-Man 是否碰到 Ghost 的简化函数
+int check_ghost_collision(int px, int py, int gx, int gy) {
+    // 简单的矩形碰撞检测 (16x16 的角色)
+    if (px < gx + TILE_SIZE &&
+        px + TILE_SIZE > gx &&
+        py < gy + TILE_SIZE &&
+        py + TILE_SIZE > gy) {
+        return 1; // 碰撞
+    }
+    return 0; // 未碰撞
+}
+
+
+int main() {
+    init_platform();
+
+    // 1. 初始化 GPIO
+    XGpio_Initialize(&Gpio_hex, XPAR_GPIO_USB_KEYCODE_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_hex, 1, 0x00000000);
+    XGpio_SetDataDirection(&Gpio_hex, 2, 0x00000000);
+
+    // 初始化gpio socre
+    XGpio Gpio_score;
+    XGpio_Initialize(&Gpio_score, XPAR_AXI_GPIO_1_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_score, 1, 0x0);
+
+    // 初始化 Pacman GPIO
+    int status_pacman = XGpio_Initialize(&Gpio_pacman, XPAR_AXI_GPIO_0_DEVICE_ID);
+    if (status_pacman != XST_SUCCESS) {
+        xil_printf("Pacman GPIO Init Failed!\n");
+    }
+    XGpio_SetDataDirection(&Gpio_pacman, 1, 0x00000000);
+
+    // 【新增】初始化 Ghost GPIO（如果硬件上有的话，否则请忽略或注释）
+    /*
+    int status_ghost = XGpio_Initialize(&Gpio_ghost, XPAR_AXI_GPIO_2_DEVICE_ID); // 假设是 AXI_GPIO_2
+    if (status_ghost != XST_SUCCESS) {
+        xil_printf("Ghost GPIO Init Failed!\n");
+    }
+    XGpio_SetDataDirection(&Gpio_ghost, 1, 0x00000000);
+    */
+
+    BYTE rcode;
+    BOOT_MOUSE_REPORT buf;
+    BOOT_KBD_REPORT kbdbuf;
+
+    BYTE runningdebugflag = 0;
+    BYTE errorflag = 0;
+    BYTE device;
+
+    // --- 游戏状态变量 ---
+    int pacman_x = 320; // 初始位置
+    int pacman_y = 224; // 初始位置
+    int speed = 2; // 速度建议设小一点，配合计数器调节
+
+    // 初始化 Pacman 初始坐标
+    u32 initial_grid = (pacman_y << 16) | pacman_x;
+    XGpio_DiscreteWrite(&Gpio_pacman, 1, initial_grid);
+
+
+    xil_printf("initializing MAX3421E...\n");
+    MAX3421E_init();
+    xil_printf("initializing USB...\n");
+    USB_init();
+
+    xil_printf("Initializing Map BRAM...\r\n");
+    init_map_memory(); // 初始化地图并计算豆子总数
+    XGpio_DiscreteWrite(&Gpio_score, 1, score); // 初始化分数显示
+
+    while (1) {
+        MAX3421E_Task();
+        USB_Task();
+
+        // ----------------------------------------------------
+        // 游戏状态机
+        // ----------------------------------------------------
+        if (game_state == GAME_STATE_PLAYING) {
+
+            // 逻辑块 1: USB 输入处理
+            if (GetUsbTaskState() == USB_STATE_RUNNING) {
+                if (!runningdebugflag) {
+                    runningdebugflag = 1;
+                    device = GetDriverandReport();
+                } else if (device == 1) {
+                    // --- 键盘处理 ---
+                    rcode = kbdPoll(&kbdbuf);
+
+                    if (rcode == hrNAK) {
+                        // 没按键，正常情况
+                    } else if (rcode) {
+                        // 通信错误，跳过本次循环
+                        xil_printf("Rcode: %x \n", rcode);
+                        continue;
+                    } else {
+                        // rcode == 0，读取成功
+                        if (kbdbuf.keycode[0] != 0) {
+                            char keycode = kbdbuf.keycode[0];
+
+                            // 这里只更新意图方向 next_direction
+                            switch (keycode) {
+                                case 0x04: case 0x50: next_direction = DIR_LEFT; break;
+                                case 0x07: case 0x4F: next_direction = DIR_RIGHT; break;
+                                case 0x1A: case 0x52: next_direction = DIR_UP; break;
+                                case 0x16: case 0x51: next_direction = DIR_DOWN; break;
+                                // 增加一个手动结束的键，比如 ESC (keycode 0x29)
+                                case 0x29: game_state = GAME_STATE_OVER; break;
+                            }
+                        }
+                    }
+                    // 把按键显示在数码管上
+                    printHex (kbdbuf.keycode[0], 1);
+
+                } else if (device == 2) {
+                    // 鼠标逻辑 忽略
+                    rcode = mousePoll(&buf);
+                    if (rcode == hrNAK) {
+                        // Do nothing
+                    } else if (rcode) {
+                        xil_printf("Rcode: %x \n", rcode);
+                        continue;
+                    }
+                }
+            } else if (GetUsbTaskState() == USB_STATE_ERROR) {
+                if (!errorflag) {
+                    errorflag = 1;
+                    xil_printf("USB Error State\n");
+                }
+            } else {
+                if (runningdebugflag) {
+                    runningdebugflag = 0;
+                    MAX3421E_init();
+                    USB_init();
+                }
+                errorflag = 0;
+            }
+
+
+            // 逻辑块 2: 物理运动处理 (无论是否有输入，每一帧都执行)
+            static int move_counter = 0;
+            move_counter++;
+
+            // 速度控制，几个周期后move一次
+            if (move_counter > 1) {
+                move_counter = 0;
+
+                // 尝试转弯逻辑
+                if (next_direction != DIR_STOP && next_direction != current_direction) {
+                    if (can_move(pacman_x, pacman_y, next_direction)) {
+                        current_direction = next_direction; // 转弯成功！
+                    }
+                }
+
+
+                if (current_direction != DIR_STOP) {
+                    // 检查当前方向是否可行
+                    if (can_move(pacman_x, pacman_y, current_direction)) {
+                        // 可以走，更新坐标
+                        switch (current_direction) {
+                            case DIR_LEFT: pacman_x -= speed; break;
+                            case DIR_RIGHT: pacman_x += speed; break;
+                            case DIR_UP:  pacman_y -= speed; break;
+                            case DIR_DOWN: pacman_y += speed; break;
+                        }
+                    } else {
+                        // 撞墙停下
+                        // 可选：如果撞墙了，可以将 current_direction = DIR_STOP;
+                    }
+
+                    // 【新增 1】吃豆子检测和胜利判定
+                    if (check_bean_eat(pacman_x, pacman_y)) {
+                        score += 10; // 一个豆子 10 分
+                        XGpio_DiscreteWrite(&Gpio_score, 1, score); // 发送给硬件
+
+                        // 胜利判断
+                        if (get_remaining_beans() == 0) {
+                            game_state = GAME_STATE_WIN;
+                            xil_printf("--- VICTORY! Total Score: %d ---\n", score);
+                        }
+                    }
+
+                    // 【新增 2】死亡检测 (简化版)
+                    // 请在此处添加你实际的 Ghost 坐标和碰撞检测函数调用
+                    if (check_ghost_collision(pacman_x, pacman_y, ghost_x_a, ghost_y_a)) {
+                        game_state = GAME_STATE_OVER;
+                        xil_printf("--- GAME OVER! Final Score: %d ---\n", score);
+                    }
+
+                    // 更新 Pacman GPIO
+                    u32 grid_data = (pacman_y << 16) | pacman_x;
+                    XGpio_DiscreteWrite(&Gpio_pacman, 1, grid_data);
+
+                    // TODO: 记得在此处更新 Ghost 的坐标（如果它们要移动的话）
+                }
+            }
+
+        // ----------------------------------------------------
+        // 游戏结束/胜利状态
+        // ----------------------------------------------------
+        } else if (game_state == GAME_STATE_WIN || game_state == GAME_STATE_OVER) {
+
+            // 无论胜利还是失败，都清空角色
+            clear_characters();
+
+            // 停留在结束状态，等待复位或其它操作
+            // 为了避免 CPU 空转，可以加入一个小的延迟
+            // sleep(1); // 如果你引入了 sleep 库
+        }
+
+
+    } // End of while(1)
+
+    cleanup_platform();
+    return 0;
+}

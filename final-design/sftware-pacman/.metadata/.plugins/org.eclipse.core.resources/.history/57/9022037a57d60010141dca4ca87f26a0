@@ -1,0 +1,54 @@
+#ifndef MAP_H_
+#define MAP_H_
+
+#include "xil_types.h"
+#include "xparameters.h"
+
+// --- BRAM 地址和地图常量 ---
+// 尝试自动匹配 BRAM 基地址
+#define BRAM_BASE_ADDR 0xC0000000
+
+// 地图参数 (统一使用 WIDTH/HEIGHT，对应 C 数组的 [y][x])
+#define MAP_WIDTH  28
+#define MAP_HEIGHT 31
+#define TILE_SIZE  16
+#define OFFSET_X   96
+#define OFFSET_Y   0
+
+// --- 瓦片类型常量 ---
+#define TILE_EMPTY 0  // 空地 (吃掉豆子后，地图格子变成 0)
+#define TILE_WALL  1  // 墙壁
+#define TILE_BEAN  2  // 豆子
+
+// --- 游戏方向常量 (供 lw_usb_main.c 使用) ---
+#define DIR_STOP   0
+#define DIR_UP     1
+#define DIR_DOWN   2
+#define DIR_LEFT   3
+#define DIR_RIGHT  4
+
+// --- 外部变量声明 ---
+// 显存/BRAM 地址的外部声明，定义在 map.c 中
+extern volatile u32 *map_vram;
+
+// --- 函数原型 ---
+// 检查网格 (gx, gy) 是否是墙 (读取静态 map_data)
+int is_grid_wall(int gx, int gy);
+
+// 检查某个方向是否可行 (读取静态 map_data)
+int can_move(int x, int y, int direction);
+
+// 初始化显存：将静态地图数据写入 BRAM，并铺满豆子
+void init_map_memory(void);
+
+// 吃豆检测并更新 BRAM (更新 map_vram)
+// 返回：1 = 吃到豆子, 0 = 没吃到
+int check_bean_eat(int x, int y);
+
+// 【新增/修复】获取剩余豆子数 (遍历 map_vram)
+// 返回：地图上剩余豆子的数量
+int get_remaining_beans(void);
+
+// (get_grid_pos, is_wall_at 等辅助函数如果不需要被 lw_usb_main.c 调用，可以不用声明在这里)
+
+#endif

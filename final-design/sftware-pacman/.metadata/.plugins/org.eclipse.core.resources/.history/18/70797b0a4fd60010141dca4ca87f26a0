@@ -1,0 +1,317 @@
+#include <stdio.h>
+#include <stdlib.h> // 包含 rand()
+#include "platform.h"
+#include "lw_usb/GenericMacros.h"
+#include "lw_usb/GenericTypeDefs.h"
+#include "lw_usb/MAX3421E.h"
+#include "lw_usb/USB.h"
+#include "lw_usb/usb_ch9.h"
+#include "lw_usb/transfer.h"
+#include "lw_usb/HID.h"
+
+#include "map.h"
+// map.h 里已经定义了 DIR_UP, DIR_DOWN 等，这里不需要重复定义
+// 如果编译报错说没有定义，请取消下面几行的注释
+/*
+#define DIR_STOP  0
+#define DIR_UP    1
+#define DIR_DOWN  2
+#define DIR_LEFT  3
+#define DIR_RIGHT 4
+*/
+
+#include "xparameters.h"
+#include <xgpio.h>
+
+extern HID_DEVICE hid_device;
+
+// --- 全局变量 ---
+
+// 1. Pacman 状态
+int current_direction = DIR_STOP;
+int next_direction = DIR_STOP;
+int pacman_x = 320;
+int pacman_y = 224;
+
+// 2. Ghost A (AI自动) 状态
+// 放在 Pacman 左边一点，防止出生重叠
+int ghostA_x = 280;
+int ghostA_y = 224;
+int ghostA_dir = DIR_LEFT; // 初始向左走
+
+// 3. Ghost B (手动 IJKL) 状态
+// 放在 Pacman 右边一点
+int ghostB_x = 360;
+int ghostB_y = 224;
+int ghostB_dir = DIR_STOP;
+int ghostB_next_dir = DIR_STOP;
+
+int speed = 2; // 移动速度
+int score = 0;
+
+// GPIO 实例
+static XGpio Gpio_hex;     // ID: 2 (USB_KEYCODE)
+static XGpio Gpio_pacman;  // ID: 0 (AXI_GPIO_0)
+static XGpio Gpio_score;   // ID: 4 (AXI_GPIO_1)
+static XGpio Gpio_ghostA;  // ID: 5 (GHOSTA_REGS)
+static XGpio Gpio_ghostB;  // ID: 6 (GHOSTB_REGS)
+
+static BYTE addr = 1;
+const char* const devclasses[] = { " Uninitialized", " HID Keyboard", " HID Mouse", " Mass storage" };
+
+BYTE GetDriverandReport() {
+    BYTE i;
+    BYTE rcode;
+    BYTE device = 0xFF;
+    BYTE tmpbyte;
+
+    DEV_RECORD* tpl_ptr;
+    xil_printf("Reached USB_STATE_RUNNING (0x40)\n");
+    for (i = 1; i < USB_NUMDEVICES; i++) {
+        tpl_ptr = GetDevtable(i);
+        if (tpl_ptr->epinfo != NULL) {
+            xil_printf("Device: %d", i);
+            xil_printf("%s \n", devclasses[tpl_ptr->devclass]);
+            device = tpl_ptr->devclass;
+        }
+    }
+    rcode = XferGetIdle(addr, 0, hid_device.interface, 0, &tmpbyte);
+    if (rcode) {
+        xil_printf("GetIdle Error. Error code: %x \n", rcode);
+    } else {
+        xil_printf("Update rate: %x \n", tmpbyte);
+    }
+    xil_printf("Protocol: ");
+    rcode = XferGetProto(addr, 0, hid_device.interface, &tmpbyte);
+    if (rcode) {
+        xil_printf("GetProto Error. Error code %x \n", rcode);
+    } else {
+        xil_printf("%d \n", tmpbyte);
+    }
+    return device;
+}
+
+void printHex (u32 data, unsigned channel)
+{
+    XGpio_DiscreteWrite (&Gpio_hex, channel, data);
+}
+
+// 辅助函数：AI 随机获取一个方向
+int get_random_direction() {
+    int r = rand() % 4; // 生成 0-3
+    switch(r) {
+        case 0: return DIR_UP;
+        case 1: return DIR_DOWN;
+        case 2: return DIR_LEFT;
+        case 3: return DIR_RIGHT;
+    }
+    return DIR_UP;
+}
+
+int main() {
+    init_platform();
+
+    // --- GPIO 初始化 ---
+
+    // 1. Hex Display & Keycode Debug (ID 2)
+    XGpio_Initialize(&Gpio_hex, XPAR_GPIO_USB_KEYCODE_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_hex, 1, 0x0); // Output
+    XGpio_SetDataDirection(&Gpio_hex, 2, 0x0); // Output
+
+    // 2. Score (ID 4)
+    XGpio_Initialize(&Gpio_score, XPAR_AXI_GPIO_1_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_score, 1, 0x0);
+
+    // 3. Pacman (ID 0)
+    int status = XGpio_Initialize(&Gpio_pacman, XPAR_AXI_GPIO_0_DEVICE_ID);
+    if (status != XST_SUCCESS) xil_printf("Pacman GPIO Init Failed!\n");
+    XGpio_SetDataDirection(&Gpio_pacman, 1, 0x0);
+
+    // 4. Ghost A (ID 5 - From xparameters.h)
+    status = XGpio_Initialize(&Gpio_ghostA, XPAR_GPIO_GHOSTA_REGS_DEVICE_ID);
+    if (status != XST_SUCCESS) xil_printf("Ghost A GPIO Init Failed!\n");
+    XGpio_SetDataDirection(&Gpio_ghostA, 1, 0x0);
+
+    // 5. Ghost B (ID 6 - From xparameters.h)
+    status = XGpio_Initialize(&Gpio_ghostB, XPAR_GPIO_GHOSTB_REGS_DEVICE_ID);
+    if (status != XST_SUCCESS) xil_printf("Ghost B GPIO Init Failed!\n");
+    XGpio_SetDataDirection(&Gpio_ghostB, 1, 0x0);
+
+
+    // --- USB 变量 ---
+    BYTE rcode;
+    BOOT_MOUSE_REPORT buf;
+    BOOT_KBD_REPORT kbdbuf;
+    BYTE runningdebugflag = 0;
+    BYTE errorflag = 0;
+    BYTE device;
+
+    // --- 写入初始坐标到硬件 ---
+    // 格式：高16位是Y，低16位是X
+    XGpio_DiscreteWrite(&Gpio_pacman, 1, (pacman_y << 16) | pacman_x);
+    XGpio_DiscreteWrite(&Gpio_ghostA, 1, (ghostA_y << 16) | ghostA_x);
+    XGpio_DiscreteWrite(&Gpio_ghostB, 1, (ghostB_y << 16) | ghostB_x);
+
+    xil_printf("initializing MAX3421E...\n");
+    MAX3421E_init();
+    xil_printf("initializing USB...\n");
+    USB_init();
+
+    xil_printf("Initializing Map BRAM...\r\n");
+    init_map_memory(); // 你的 map.c 里的函数，初始化墙壁和豆子
+
+    while (1) {
+        MAX3421E_Task();
+        USB_Task();
+
+        // --- 逻辑块 1: USB 输入处理 ---
+        if (GetUsbTaskState() == USB_STATE_RUNNING) {
+            if (!runningdebugflag) {
+                runningdebugflag = 1;
+                device = GetDriverandReport();
+            } else if (device == 1) {
+                // --- 键盘 ---
+                rcode = kbdPoll(&kbdbuf);
+                if (rcode == hrNAK) {
+                    // 无按键
+                } else if (rcode) {
+                    continue; // 错误
+                } else {
+                    if (kbdbuf.keycode[0] != 0) {
+                        char keycode = kbdbuf.keycode[0];
+
+                        // Pacman 控制 (WASD 或 箭头)
+                        switch (keycode) {
+                            case 0x04: case 0x50: next_direction = DIR_LEFT; break;
+                            case 0x07: case 0x4F: next_direction = DIR_RIGHT; break;
+                            case 0x1A: case 0x52: next_direction = DIR_UP; break;
+                            case 0x16: case 0x51: next_direction = DIR_DOWN; break;
+
+                            // Ghost B 控制 (IJKL)
+                            case 0x0C: ghostB_next_dir = DIR_UP; break;    // I
+                            case 0x0D: ghostB_next_dir = DIR_LEFT; break;  // J
+                            case 0x0E: ghostB_next_dir = DIR_DOWN; break;  // K
+                            case 0x0F: ghostB_next_dir = DIR_RIGHT; break; // L
+                        }
+                    }
+                }
+                printHex (kbdbuf.keycode[0], 1); // 数码管显示按键
+
+            } else if (device == 2) {
+                // 鼠标忽略
+                rcode = mousePoll(&buf);
+                if (rcode == hrNAK) { }
+                else if (rcode) { continue; }
+            }
+        } else if (GetUsbTaskState() == USB_STATE_ERROR) {
+            if (!errorflag) {
+                errorflag = 1;
+                xil_printf("USB Error State\n");
+            }
+        } else {
+            if (runningdebugflag) {
+                runningdebugflag = 0;
+                MAX3421E_init();
+                USB_init();
+            }
+            errorflag = 0;
+        }
+
+        // --- 逻辑块 2: 物理运动处理 ---
+        // 使用计数器降低移动频率
+        static int move_counter = 0;
+        move_counter++;
+
+        if (move_counter > 1) { // 调节这里的数字改变速度
+            move_counter = 0;
+
+            // =========================
+            // 1. Pacman 移动逻辑
+            // =========================
+            // 尝试转弯
+            if (next_direction != DIR_STOP && next_direction != current_direction) {
+                if (can_move(pacman_x, pacman_y, next_direction)) {
+                    current_direction = next_direction;
+                }
+            }
+            // 执行移动
+            if (current_direction != DIR_STOP) {
+                if (can_move(pacman_x, pacman_y, current_direction)) {
+                    switch (current_direction) {
+                        case DIR_LEFT:  pacman_x -= speed; break;
+                        case DIR_RIGHT: pacman_x += speed; break;
+                        case DIR_UP:    pacman_y -= speed; break;
+                        case DIR_DOWN:  pacman_y += speed; break;
+                    }
+                }
+                // 吃豆检测
+                if (check_bean_eat(pacman_x, pacman_y)) {
+                    score += 10;
+                    XGpio_DiscreteWrite(&Gpio_score, 1, score);
+                }
+                // 发送坐标给硬件
+                XGpio_DiscreteWrite(&Gpio_pacman, 1, (pacman_y << 16) | pacman_x);
+            }
+
+            // =========================
+            // 2. Ghost B 移动逻辑 (手动)
+            // =========================
+            if (ghostB_next_dir != DIR_STOP && ghostB_next_dir != ghostB_dir) {
+                if (can_move(ghostB_x, ghostB_y, ghostB_next_dir)) {
+                    ghostB_dir = ghostB_next_dir;
+                }
+            }
+            if (ghostB_dir != DIR_STOP) {
+                if (can_move(ghostB_x, ghostB_y, ghostB_dir)) {
+                    switch (ghostB_dir) {
+                        case DIR_LEFT:  ghostB_x -= speed; break;
+                        case DIR_RIGHT: ghostB_x += speed; break;
+                        case DIR_UP:    ghostB_y -= speed; break;
+                        case DIR_DOWN:  ghostB_y += speed; break;
+                    }
+                }
+                // 发送 Ghost B 坐标 (ID 6)
+                XGpio_DiscreteWrite(&Gpio_ghostB, 1, (ghostB_y << 16) | ghostB_x);
+            }
+
+            // =========================
+            // 3. Ghost A 移动逻辑 (自动AI)
+            // =========================
+            int moved = 0;
+            // 3.1 尝试沿当前方向继续走
+            if (ghostA_dir != DIR_STOP && can_move(ghostA_x, ghostA_y, ghostA_dir)) {
+                moved = 1;
+            } else {
+                // 3.2 如果撞墙了，或者停止了，尝试找个新方向
+                // 尝试4次，避免死循环
+                int temp_dir = get_random_direction();
+                for(int k=0; k<4; k++) {
+                    if (can_move(ghostA_x, ghostA_y, temp_dir)) {
+                        ghostA_dir = temp_dir;
+                        moved = 1;
+                        break;
+                    }
+                    // 顺时针换一个方向试
+                    temp_dir = (temp_dir % 4) + 1;
+                }
+            }
+
+            if (moved) {
+                switch (ghostA_dir) {
+                    case DIR_LEFT:  ghostA_x -= speed; break;
+                    case DIR_RIGHT: ghostA_x += speed; break;
+                    case DIR_UP:    ghostA_y -= speed; break;
+                    case DIR_DOWN:  ghostA_y += speed; break;
+                }
+            }
+
+            // 发送 Ghost A 坐标 (ID 5)
+            XGpio_DiscreteWrite(&Gpio_ghostA, 1, (ghostA_y << 16) | ghostA_x);
+
+        } // End of speed control logic
+
+    } // End of while(1)
+
+    cleanup_platform();
+    return 0;
+}

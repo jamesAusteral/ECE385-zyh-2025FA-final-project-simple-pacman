@@ -1,0 +1,52 @@
+#ifndef MAP_H_
+#define MAP_H_
+
+#include "xil_types.h"
+#include "xparameters.h" // 必须包含，用于获取 BRAM 地址常量
+
+// 尝试自动匹配 BRAM 基地址
+// 如果报错，请去 xparameters.h 搜索 "BRAM" 找到正确的名字替换这里
+
+#define BRAM_BASE_ADDR 0xC0000000
+
+
+// 地图参数
+#define MAP_WIDTH  28
+#define MAP_HEIGHT 31
+#define TILE_SIZE  16
+#define OFFSET_X   96
+#define OFFSET_Y   0
+
+// 定义方向常量
+#define DIR_STOP  0
+#define DIR_UP    1
+#define DIR_DOWN  2
+#define DIR_LEFT  3
+#define DIR_RIGHT 4
+
+#define TILE_EMPTY 0
+#define TILE_WALL  1
+#define TILE_BEAN  2
+
+// 简单的碰撞检测函数
+// 输入：像素坐标 (x, y)
+// 输出：1 = 是墙, 0 = 空地
+int is_wall_at(int x, int y);
+
+// 检查某个方向是否可行
+// 输入：当前像素坐标，意图移动的方向 (DIR_UP, etc.)
+// 输出：1 = 可以走, 0 = 会撞墙
+int can_move(int x, int y, int direction);
+
+// 将 Pac-Man 的中心点或关键点转换为网格坐标
+void get_grid_pos(int x, int y, int *grid_x, int *grid_y);
+
+
+// 初始化显存：将静态地图数据写入 BRAM，并铺满豆子
+void init_map_memory();
+
+// 吃豆检测
+// 返回：1 = 吃到豆子, 0 = 没吃到
+int check_bean_eat(int x, int y);
+
+#endif

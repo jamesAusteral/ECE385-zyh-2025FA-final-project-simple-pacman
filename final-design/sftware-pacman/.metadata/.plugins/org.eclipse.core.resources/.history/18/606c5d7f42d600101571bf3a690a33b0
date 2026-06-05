@@ -1,0 +1,439 @@
+#include <stdio.h>
+#include <stdlib.h>     // abs()
+#include <string.h>     // memset()
+
+#include "platform.h"
+#include "lw_usb/GenericMacros.h"
+#include "lw_usb/GenericTypeDefs.h"
+#include "lw_usb/MAX3421E.h"
+#include "lw_usb/USB.h"
+#include "lw_usb/usb_ch9.h"
+#include "lw_usb/transfer.h"
+#include "lw_usb/HID.h"
+
+#include "map.h"
+
+#include "xparameters.h"
+#include <xgpio.h>
+
+extern HID_DEVICE hid_device;
+
+/************* 方向常量（和 map.h 保持一致） *************/
+#define DIR_STOP  0
+#define DIR_UP    1
+#define DIR_DOWN  2
+#define DIR_LEFT  3
+#define DIR_RIGHT 4
+
+/************* 全局状态变量 *************/
+
+// Pacman 方向
+int current_direction = DIR_STOP;
+int next_direction    = DIR_STOP;
+
+// Pacman 像素坐标（以你之前设置为准）
+int pacman_x = 320;
+int pacman_y = 224;
+
+// Ghost A（自动 BFS）
+int ghostA_x = 192;     // 已经根据地图算过，是路上
+int ghostA_y = 160;
+
+// Ghost B（手动 IJKL）
+int ghostB_x   = 432;   // 路上
+int ghostB_y   = 160;
+int ghostB_dir = DIR_STOP;
+
+// 分数
+int score = 0;
+
+/************* GPIO 句柄 *************/
+static XGpio Gpio_hex;       // 数码管显示 keycode
+static XGpio Gpio_pacman;    // Pacman 坐标 GPIO
+static XGpio Gpio_ghostA;    // Ghost A 坐标 GPIO
+static XGpio Gpio_ghostB;    // Ghost B 坐标 GPIO
+
+/************* USB 设备描述 *************/
+static BYTE addr = 1; // hard-wired USB address
+const char* const devclasses[] = {
+    " Uninitialized",
+    " HID Keyboard",
+    " HID Mouse",
+    " Mass storage"
+};
+
+/************* 辅助函数：打印 USB 设备信息 *************/
+BYTE GetDriverandReport() {
+    BYTE i;
+    BYTE rcode;
+    BYTE device = 0xFF;
+    BYTE tmpbyte;
+
+    DEV_RECORD* tpl_ptr;
+    xil_printf("Reached USB_STATE_RUNNING (0x40)\n");
+    for (i = 1; i < USB_NUMDEVICES; i++) {
+        tpl_ptr = GetDevtable(i);
+        if (tpl_ptr->epinfo != NULL) {
+            xil_printf("Device: %d", i);
+            xil_printf("%s \n", devclasses[tpl_ptr->devclass]);
+            device = tpl_ptr->devclass;
+        }
+    }
+    // Query rate and protocol
+    rcode = XferGetIdle(addr, 0, hid_device.interface, 0, &tmpbyte);
+    if (rcode) {
+        xil_printf("GetIdle Error. Error code: %x \n", rcode);
+    } else {
+        xil_printf("Update rate: %x \n", tmpbyte);
+    }
+    xil_printf("Protocol: ");
+    rcode = XferGetProto(addr, 0, hid_device.interface, &tmpbyte);
+    if (rcode) {
+        xil_printf("GetProto Error. Error code %x \n", rcode);
+    } else {
+        xil_printf("%d \n", tmpbyte);
+    }
+    return device;
+}
+
+void printHex(u32 data, unsigned channel) {
+    XGpio_DiscreteWrite(&Gpio_hex, channel, data);
+}
+
+/************* Ghost A BFS 寻路 *************/
+
+// 在 map.c 里已经有 is_grid_wall / MAP_WIDTH / MAP_HEIGHT 等
+
+int bfs_next_direction(int gx, int gy, int px, int py) {
+    static int visited[MAP_HEIGHT][MAP_WIDTH];
+    static int parent_x[MAP_HEIGHT][MAP_WIDTH];
+    static int parent_y[MAP_HEIGHT][MAP_WIDTH];
+
+    // 1. 初始化 visited/parent
+    memset(visited, 0, sizeof(visited));
+    for (int y = 0; y < MAP_HEIGHT; y++) {
+        for (int x = 0; x < MAP_WIDTH; x++) {
+            parent_x[y][x] = -1;
+            parent_y[y][x] = -1;
+        }
+    }
+
+    // 边界检查
+    if (gx < 0 || gx >= MAP_WIDTH || gy < 0 || gy >= MAP_HEIGHT) return DIR_STOP;
+    if (px < 0 || px >= MAP_WIDTH || py < 0 || py >= MAP_HEIGHT) return DIR_STOP;
+
+    // 如果本身就在 Pacman 那个格子，就不动
+    if (gx == px && gy == py) {
+        return DIR_STOP;
+    }
+
+    // 2. BFS 队列
+    int qx[1024];
+    int qy[1024];
+    int qh = 0, qt = 0;
+
+    qx[qt] = gx;
+    qy[qt] = gy;
+    qt++;
+    visited[gy][gx] = 1;
+
+    // 四个方向：右、左、下、上
+    int dirs[4][2] = { {1,0}, {-1,0}, {0,1}, {0,-1} };
+
+    int found = 0;
+    while (qh < qt) {
+        int x = qx[qh];
+        int y = qy[qh];
+        qh++;
+
+        if (x == px && y == py) {
+            found = 1;
+            break;
+        }
+
+        for (int i = 0; i < 4; i++) {
+            int nx = x + dirs[i][0];
+            int ny = y + dirs[i][1];
+
+            if (nx < 0 || nx >= MAP_WIDTH || ny < 0 || ny >= MAP_HEIGHT) continue;
+            if (is_grid_wall(nx, ny)) continue;
+            if (visited[ny][nx]) continue;
+
+            visited[ny][nx] = 1;
+            parent_x[ny][nx] = x;
+            parent_y[ny][nx] = y;
+            qx[qt] = nx;
+            qy[qt] = ny;
+            qt++;
+        }
+    }
+
+    if (!found) {
+        // 找不到路，就不动
+        return DIR_STOP;
+    }
+
+    // 3. 从目标回溯到紧邻 ghost 的下一步格子
+    int cx = px;
+    int cy = py;
+
+    while (!(cx == gx && cy == gy)) {
+        int px0 = parent_x[cy][cx];
+        int py0 = parent_y[cy][cx];
+
+        // 防御：如果 parent 无效，就停下
+        if (px0 < 0 || py0 < 0) {
+            return DIR_STOP;
+        }
+
+        // parent 正好是幽灵所在格子，cx,cy 就是幽灵下一步要走去的格子
+        if (px0 == gx && py0 == gy) {
+            if (cx > gx) return DIR_RIGHT;
+            if (cx < gx) return DIR_LEFT;
+            if (cy > gy) return DIR_DOWN;
+            if (cy < gy) return DIR_UP;
+        }
+
+        cx = px0;
+        cy = py0;
+    }
+
+    return DIR_STOP;
+}
+
+void update_ghostA() {
+    // 把像素坐标转换为地图格子坐标（用中心点）
+    int gx = (ghostA_x - OFFSET_X + 8) / TILE_SIZE;
+    int gy = (ghostA_y - OFFSET_Y + 8) / TILE_SIZE;
+
+    int px = (pacman_x - OFFSET_X + 8) / TILE_SIZE;
+    int py = (pacman_y - OFFSET_Y + 8) / TILE_SIZE;
+
+    int dir = bfs_next_direction(gx, gy, px, py);
+
+    if (dir != DIR_STOP && can_move(ghostA_x, ghostA_y, dir)) {
+        switch (dir) {
+            case DIR_UP:    ghostA_y -= 2; break;
+            case DIR_DOWN:  ghostA_y += 2; break;
+            case DIR_LEFT:  ghostA_x -= 2; break;
+            case DIR_RIGHT: ghostA_x += 2; break;
+        }
+    }
+
+    u32 pack = (ghostA_y << 16) | (ghostA_x & 0x3FF);
+    XGpio_DiscreteWrite(&Gpio_ghostA, 1, pack);
+}
+
+/************* Ghost B（IJKL 手动控制） *************/
+
+void update_ghostB() {
+    if (ghostB_dir != DIR_STOP && can_move(ghostB_x, ghostB_y, ghostB_dir)) {
+        switch (ghostB_dir) {
+            case DIR_UP:    ghostB_y -= 2; break;
+            case DIR_DOWN:  ghostB_y += 2; break;
+            case DIR_LEFT:  ghostB_x -= 2; break;
+            case DIR_RIGHT: ghostB_x += 2; break;
+        }
+    }
+
+    u32 pack = (ghostB_y << 16) | (ghostB_x & 0x3FF);
+    XGpio_DiscreteWrite(&Gpio_ghostB, 1, pack);
+}
+
+/************* 主函数 *************/
+
+int main() {
+    init_platform();
+
+    // 1. 初始化 GPIO（数码管）
+    XGpio_Initialize(&Gpio_hex, XPAR_GPIO_USB_KEYCODE_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_hex, 1, 0x00000000);
+    XGpio_SetDataDirection(&Gpio_hex, 2, 0x00000000);
+
+    // 2. 初始化 GPIO（分数）
+    XGpio Gpio_score;
+    XGpio_Initialize(&Gpio_score, XPAR_AXI_GPIO_1_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_score, 1, 0x00000000);
+
+    // 3. 初始化 Pacman GPIO
+    int status = XGpio_Initialize(&Gpio_pacman, XPAR_AXI_GPIO_0_DEVICE_ID);
+    if (status != XST_SUCCESS) {
+        xil_printf("Pacman GPIO Init Failed!\n");
+    }
+    XGpio_SetDataDirection(&Gpio_pacman, 1, 0x00000000);
+
+    // 4. 初始化 Ghost A / B GPIO
+    XGpio_Initialize(&Gpio_ghostA, XPAR_GPIO_GHOSTA_REGS_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_ghostA, 1, 0x00000000);
+
+    XGpio_Initialize(&Gpio_ghostB, XPAR_GPIO_GHOSTB_REGS_DEVICE_ID);
+    XGpio_SetDataDirection(&Gpio_ghostB, 1, 0x00000000);
+
+    // 5. USB 相关变量
+    BYTE rcode;
+    BOOT_MOUSE_REPORT buf;
+    BOOT_KBD_REPORT  kbdbuf;
+
+    BYTE runningdebugflag = 0;
+    BYTE errorflag        = 0;
+    BYTE device           = 0xFF;
+
+    int speed = 2;
+
+    // 初始 Pacman 坐标写到 GPIO
+    u32 initial_grid = (pacman_y << 16) | (pacman_x & 0x3FF);
+    XGpio_DiscreteWrite(&Gpio_pacman, 1, initial_grid);
+
+    // 初始化地图（写 BRAM：墙 / 豆子）
+    xil_printf("Initializing Map BRAM...\r\n");
+    init_map_memory();
+
+    // 初始化 USB 控制器
+    xil_printf("initializing MAX3421E...\n");
+    MAX3421E_init();
+    xil_printf("initializing USB...\n");
+    USB_init();
+
+    /************* 主循环 *************/
+    while (1) {
+
+        // USB Host 任务（必须每帧调用）
+        MAX3421E_Task();
+        USB_Task();
+
+        /********** 逻辑块 1：USB 键盘输入处理 **********/
+        if (GetUsbTaskState() == USB_STATE_RUNNING) {
+
+            if (!runningdebugflag) {
+                runningdebugflag = 1;
+                device = GetDriverandReport();
+            }
+            else if (device == 1) {
+                // 键盘
+                rcode = kbdPoll(&kbdbuf);
+                if (rcode == hrNAK) {
+                    // 没有新按键，正常
+                } else if (rcode) {
+                    xil_printf("Rcode: %x \n", rcode);
+                    continue;
+                } else {
+                    // rcode == 0，读到按键
+                    if (kbdbuf.keycode[0] != 0) {
+                        BYTE keycode = kbdbuf.keycode[0];
+
+                        // ---- Pacman：WASD 控制 ----
+                        switch (keycode) {
+                            case 0x04: next_direction = DIR_LEFT;  break; // A
+                            case 0x07: next_direction = DIR_RIGHT; break; // D
+                            case 0x1A: next_direction = DIR_UP;    break; // W
+                            case 0x16: next_direction = DIR_DOWN;  break; // S
+                            default: break;
+                        }
+
+                        // ---- Ghost B：IJKL 控制 ----
+                        switch (keycode) {
+                            case 0x0C: ghostB_dir = DIR_UP;    break; // I
+                            case 0x0D: ghostB_dir = DIR_LEFT;  break; // J
+                            case 0x0E: ghostB_dir = DIR_DOWN;  break; // K
+                            case 0x0F: ghostB_dir = DIR_RIGHT; break; // L
+                            default: break;
+                        }
+
+                        // 数码管显示 keycode
+                        printHex(kbdbuf.keycode[0], 1);
+                    }
+                }
+            }
+            else if (device == 2) {
+                // 鼠标（不用）
+                rcode = mousePoll(&buf);
+                if (rcode == hrNAK) {
+                    // no move
+                } else if (rcode) {
+                    xil_printf("Rcode: %x \n", rcode);
+                    continue;
+                }
+            }
+        }
+        else if (GetUsbTaskState() == USB_STATE_ERROR) {
+            if (!errorflag) {
+                errorflag = 1;
+                xil_printf("USB Error State\n");
+            }
+        } else {
+            if (runningdebugflag) {
+                runningdebugflag = 0;
+                MAX3421E_init();
+                USB_init();
+            }
+            errorflag = 0;
+        }
+
+        /********** 逻辑块 2：每帧移动（Pacman + Ghost） **********/
+        static int move_counter  = 0;
+        static int ghost_counter = 0;
+
+        move_counter++;
+
+        // 控制移速：每 2 帧动一次
+        if (move_counter > 1) {
+            move_counter = 0;
+
+            // ① 如果当前方向撞墙，清空 current_direction
+            if (current_direction != DIR_STOP &&
+                !can_move(pacman_x, pacman_y, current_direction)) {
+
+                current_direction = DIR_STOP;
+            }
+
+            // ② 尝试用 next_direction 接管
+            if (next_direction != DIR_STOP &&
+                can_move(pacman_x, pacman_y, next_direction)) {
+
+                current_direction = next_direction;
+            }
+
+            // ③ 按 current_direction 真正移动 Pacman
+            if (current_direction != DIR_STOP &&
+                can_move(pacman_x, pacman_y, current_direction)) {
+
+                switch (current_direction) {
+                    case DIR_LEFT:  pacman_x -= speed; break;
+                    case DIR_RIGHT: pacman_x += speed; break;
+                    case DIR_UP:    pacman_y -= speed; break;
+                    case DIR_DOWN:  pacman_y += speed; break;
+                }
+            }
+
+            // ④ 吃豆子检测
+            if (check_bean_eat(pacman_x, pacman_y)) {
+                score += 10;
+                XGpio_DiscreteWrite(&Gpio_score, 1, score);
+            }
+
+            // ⑤ Pacman 坐标写到 GPIO（给 Vivado）
+            u32 grid_data = (pacman_y << 16) | (pacman_x & 0x3FF);
+            XGpio_DiscreteWrite(&Gpio_pacman, 1, grid_data);
+
+            // ⑥ GhostA / GhostB 更新（降频调用 BFS）
+            ghost_counter++;
+            if (ghost_counter >= 3) {
+                ghost_counter = 0;
+                update_ghostA();   // 自动寻路
+                update_ghostB();   // IJKL 手动控制
+            }
+        }
+
+        /********** 碰撞检测（打印信息） **********/
+        if (abs(pacman_x - ghostA_x) < 12 && abs(pacman_y - ghostA_y) < 12) {
+            xil_printf("Pacman hit by Ghost A! Game Over!\n");
+        }
+
+        if (abs(pacman_x - ghostB_x) < 12 && abs(pacman_y - ghostB_y) < 12) {
+            xil_printf("Pacman hit by Ghost B! Game Over!\n");
+        }
+    }
+
+    cleanup_platform();
+    return 0;
+}

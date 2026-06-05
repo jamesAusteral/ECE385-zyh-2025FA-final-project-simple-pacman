@@ -1,0 +1,102 @@
+{
+   "ActiveEmotionalView":"Default View",
+   "Default View_ScaleFactor":"0.868603",
+   "Default View_TopLeft":"167,-1342",
+   "ExpandedHierarchyInLayout":"",
+   "guistr":"# # String gsaved with Nlview 7.0r6  2020-01-29 bk=1.5227 VDI=41 GEI=36 GUI=JA:10.0 non-TLS
+#  -string -flagsOSRD
+preplace port uart_rtl_0 -pg 1 -lvl 6 -x 2090 -y -320 -defaultsOSRD
+preplace port gpio_usb_int -pg 1 -lvl 6 -x 2090 -y -50 -defaultsOSRD
+preplace port gpio_usb_keycode_0 -pg 1 -lvl 6 -x 2090 -y 140 -defaultsOSRD
+preplace port gpio_usb_keycode_1 -pg 1 -lvl 6 -x 2090 -y 160 -defaultsOSRD
+preplace port gpio_usb_rst -pg 1 -lvl 6 -x 2090 -y -210 -defaultsOSRD
+preplace port gpio_pacman_regs -pg 1 -lvl 6 -x 2090 -y -130 -defaultsOSRD
+preplace port map_bram -pg 1 -lvl 0 -x -160 -y -70 -defaultsOSRD
+preplace port gpio_score -pg 1 -lvl 6 -x 2090 -y -440 -defaultsOSRD
+preplace port gpio_ghostA_regs -pg 1 -lvl 6 -x 2090 -y -650 -defaultsOSRD
+preplace port gpio_ghostB_regs -pg 1 -lvl 6 -x 2090 -y -860 -defaultsOSRD
+preplace port port-id_clk_100MHz -pg 1 -lvl 0 -x -160 -y 450 -defaultsOSRD
+preplace port port-id_reset_rtl_0 -pg 1 -lvl 0 -x -160 -y 380 -defaultsOSRD
+preplace port port-id_usb_spi_sclk -pg 1 -lvl 6 -x 2090 -y 700 -defaultsOSRD
+preplace port port-id_usb_spi_mosi -pg 1 -lvl 6 -x 2090 -y 580 -defaultsOSRD
+preplace port port-id_usb_spi_miso -pg 1 -lvl 0 -x -160 -y 830 -defaultsOSRD
+preplace port gpio_game_state -pg 1 -lvl 6 -x 2090 -y -1030 -defaultsOSRD
+preplace portBus usb_spi_ss -pg 1 -lvl 6 -x 2090 -y 760 -defaultsOSRD
+preplace inst microblaze_0 -pg 1 -lvl 2 -x 630 -y 210 -defaultsOSRD
+preplace inst microblaze_0_local_memory -pg 1 -lvl 3 -x 1100 -y 200 -defaultsOSRD
+preplace inst microblaze_0_axi_periph -pg 1 -lvl 4 -x 1490 -y 480 -defaultsOSRD
+preplace inst mdm_1 -pg 1 -lvl 2 -x 630 -y 350 -defaultsOSRD
+preplace inst clk_wiz_1 -pg 1 -lvl 2 -x 630 -y 500 -defaultsOSRD
+preplace inst rst_clk_wiz_1_100M -pg 1 -lvl 3 -x 1100 -y 390 -defaultsOSRD
+preplace inst axi_uartlite_0 -pg 1 -lvl 4 -x 1490 -y -230 -defaultsOSRD
+preplace inst gpio_usb_rst -pg 1 -lvl 5 -x 1900 -y -210 -defaultsOSRD
+preplace inst gpio_usb_keycode -pg 1 -lvl 5 -x 1900 -y 160 -defaultsOSRD
+preplace inst gpio_usb_int -pg 1 -lvl 5 -x 1900 -y -40 -defaultsOSRD
+preplace inst timer_usb_axi -pg 1 -lvl 4 -x 1490 -y 30 -defaultsOSRD
+preplace inst spi_usb -pg 1 -lvl 5 -x 1900 -y 670 -defaultsOSRD
+preplace inst xlconcat_0 -pg 1 -lvl 4 -x 1490 -y 910 -defaultsOSRD
+preplace inst microblaze_0_axi_intc -pg 1 -lvl 5 -x 1900 -y 350 -defaultsOSRD
+preplace inst axi_gpio_0 -pg 1 -lvl 2 -x 630 -y -100 -defaultsOSRD
+preplace inst axi_bram_ctrl_0 -pg 1 -lvl 2 -x 630 -y 60 -defaultsOSRD
+preplace inst blk_mem_gen_0 -pg 1 -lvl 1 -x 180 -y -80 -defaultsOSRD
+preplace inst axi_gpio_1 -pg 1 -lvl 2 -x 630 -y -320 -defaultsOSRD
+preplace inst gpio_ghostA_regs -pg 1 -lvl 2 -x 630 -y -650 -defaultsOSRD
+preplace inst gpio_ghostB_regs -pg 1 -lvl 2 -x 630 -y -860 -defaultsOSRD
+preplace inst gpio_game_state -pg 1 -lvl 2 -x 630 -y -1030 -defaultsOSRD
+preplace netloc axi_uartlite_0_interrupt 1 3 2 1300 1040 1700J
+preplace netloc clk_100MHz_1 1 0 2 N 450 280
+preplace netloc clk_wiz_1_locked 1 2 1 900 430n
+preplace netloc gpio_usb_int_ip2intc_irpt 1 3 3 1320 1070 N 1070 2050
+preplace netloc io1_i_0_1 1 0 6 NJ 830 N 830 NJ 830 1270 1090 N 1090 2040
+preplace netloc mdm_1_debug_sys_rst 1 1 2 370 570 880
+preplace netloc microblaze_0_Clk 1 1 4 330 430 890 100 1300 -120 1750
+preplace netloc reset_rtl_0_1 1 0 3 NJ 380 290 580 910J
+preplace netloc rst_clk_wiz_1_100M_bus_struct_reset 1 2 2 910 110 1270
+preplace netloc rst_clk_wiz_1_100M_mb_reset 1 1 4 360 600 NJ 600 1280 1050 1780
+preplace netloc rst_clk_wiz_1_100M_peripheral_aresetn 1 1 4 320 590 N 590 1310 -140 1760
+preplace netloc spi_usb_io0_o 1 5 1 2070 580n
+preplace netloc spi_usb_ip2intc_irpt 1 3 3 1290 1080 N 1080 2020
+preplace netloc spi_usb_sck_o 1 5 1 2070 680n
+preplace netloc spi_usb_ss_o 1 5 1 2060 700n
+preplace netloc timer_usb_axi_interrupt 1 3 2 1310 1060 1680
+preplace netloc xlconcat_0_dout 1 4 1 1770 360n
+preplace netloc BRAM_PORTB_0_1 1 0 1 N -70
+preplace netloc axi_bram_ctrl_0_BRAM_PORTA 1 0 3 -140 -10 290 -20 910
+preplace netloc axi_gpio_0_GPIO 1 2 4 910J -130 NJ -130 NJ -130 NJ
+preplace netloc axi_gpio_1_GPIO 1 2 4 910J -440 NJ -440 NJ -440 NJ
+preplace netloc axi_intc_0_interrupt 1 1 5 340 1020 N 1020 N 1020 N 1020 2030
+preplace netloc axi_uartlite_0_UART 1 4 2 1710 -320 N
+preplace netloc gpio_ghostA_regs_tri_o_GPIO 1 2 4 NJ -650 NJ -650 NJ -650 NJ
+preplace netloc gpio_ghostB_regs_tri_o_GPIO 1 2 4 NJ -860 NJ -860 NJ -860 NJ
+preplace netloc gpio_usb_int_GPIO 1 5 1 N -50
+preplace netloc gpio_usb_keycode_GPIO 1 5 1 2070 140n
+preplace netloc gpio_usb_keycode_GPIO2 1 5 1 2070 160n
+preplace netloc gpio_usb_rst_GPIO 1 5 1 N -210
+preplace netloc microblaze_0_axi_dp 1 2 2 900J 280 1280
+preplace netloc microblaze_0_axi_periph_M00_AXI 1 4 1 1730 300n
+preplace netloc microblaze_0_axi_periph_M01_AXI 1 3 2 1320 -100 1650
+preplace netloc microblaze_0_axi_periph_M02_AXI 1 4 1 1720 -60n
+preplace netloc microblaze_0_axi_periph_M03_AXI 1 4 1 1740 140n
+preplace netloc microblaze_0_axi_periph_M04_AXI 1 4 1 1710 -230n
+preplace netloc microblaze_0_axi_periph_M05_AXI 1 4 1 1740 460n
+preplace netloc microblaze_0_axi_periph_M06_AXI 1 3 2 1320 -80 1640
+preplace netloc microblaze_0_axi_periph_M07_AXI 1 1 4 370 -180 NJ -180 1270J -150 1660
+preplace netloc microblaze_0_axi_periph_M08_AXI 1 1 4 350 1000 NJ 1000 NJ 1000 1660
+preplace netloc microblaze_0_axi_periph_M09_AXI 1 1 4 370 -400 NJ -400 NJ -400 1670
+preplace netloc microblaze_0_axi_periph_M10_AXI 1 1 4 310 1010 NJ 1010 NJ 1010 1650
+preplace netloc microblaze_0_axi_periph_M11_AXI 1 1 4 300 1030 NJ 1030 NJ 1030 1640
+preplace netloc microblaze_0_debug 1 1 2 370 420 870J
+preplace netloc microblaze_0_dlmb_1 1 2 1 870 170n
+preplace netloc microblaze_0_ilmb_1 1 2 1 880 190n
+preplace netloc axi_gpio_game_state_GPIO 1 2 4 NJ -1030 NJ -1030 NJ -1030 NJ
+preplace netloc microblaze_0_axi_periph_M12_AXI 1 1 4 370 -950 NJ -950 NJ -950 1690
+levelinfo -pg 1 -160 180 630 1100 1490 1900 2090
+pagesize -pg 1 -db -bbox -sgen -300 -1110 2280 1130
+"
+}
+{
+   "da_axi4_cnt":"18",
+   "da_board_cnt":"22",
+   "da_clkrst_cnt":"3",
+   "da_mb_cnt":"1"
+}
